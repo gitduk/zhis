@@ -1,6 +1,7 @@
 [package]
 name = "zhis"
 version = "0.8.3"
+repository = "https://github.com/gitduk/zhis"
 edition = "2021"
 description = "A shell history tool for zsh, written in Rust. Records every command with its working directory, exit status, and duration."
 license = "MIT"
@@ -19,3 +20,12 @@ tempfile = "3"
 [profile.release]
 strip = true
 lto = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+# Ship only GitHub Releases, never crates.io
+[package.metadata.release]
+publish = false
