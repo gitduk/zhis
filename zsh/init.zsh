@@ -111,7 +111,7 @@ _fhistory_select() {
 			--bind "start:reload($reload)" \
 			--bind "tab:accept" \
 			--bind "ctrl-/:execute-silent(if [ -f $qstate ]; then rm -f $qstate; else touch $qstate; fi)+transform:$fit" \
-			--bind "ctrl-g:execute-silent($flip)+reload($reload)" \
+			--bind "ctrl-r:execute-silent($flip)+reload($reload)" \
 			--bind "ctrl-u:execute-silent($uflip)+reload($reload)" \
 			--bind "focus:transform:$fit" \
 			--bind "resize:transform:$fit" \

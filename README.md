@@ -52,7 +52,7 @@ blank directory and never render red.
 | ------------------ | ------------------------------------------------- |
 | `ctrl-r`           | Open the picker, searching for what is on the line |
 | `up` / `down`      | Open the picker on an empty line; otherwise step line history |
-| `ctrl-g`           | Toggle global / current-directory history         |
+| `ctrl-r` (in picker) | Toggle global / current-directory history         |
 | `ctrl-u`           | Toggle the dedupe view (on by default)            |
 | `ctrl-d`           | Delete the selected entry (no-op on a running one) |
 | `ctrl-x`           | Delete all entries with the same command          |
@@ -62,7 +62,7 @@ blank directory and never render red.
 Pass `-no-arrow-binds` to `zhis init` to keep the default up/down behavior.
 Only `ctrl-r` opens the picker then.
 
-The picker opens on the current directory's history; `ctrl-g` widens it to
+The picker opens on the current directory's history; `ctrl-r` again widens it to
 every directory and back. Which mode you are in is shown at the left of the
 match counter.
 
