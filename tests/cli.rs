@@ -49,11 +49,33 @@ fn no_args_and_unknown_command_are_usage_errors() {
 
     let out = run(dir.path(), &[]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"));
 
     let out = run(dir.path(), &["frobnicate"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown command"));
+}
+
+#[test]
+fn help_and_version_go_to_stdout_and_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["help"][..],
+        &["-h"],
+        &["--help"],
+        &["list", "-h"],
+        &["add", "--help"],
+    ] {
+        let out = run(dir.path(), args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Usage:"),
+            "{args:?}"
+        );
+    }
+    let out = run(dir.path(), &["--version"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("zhis "));
 }
 
 #[test]

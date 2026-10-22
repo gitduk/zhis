@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cli::{die_err, die_usage, flags_or_die, int_flag};
+use cli::{die_err, die_usage, flags_or_die, int_flag, HELP};
 use import::{import_history, import_jsonl};
 use render::{format_row, format_running_row, preview_lines, zsh_layout_vars};
 use store::{Entry, Query, Store, StoreError};
@@ -264,10 +264,12 @@ fn cmd_init(args: &[String]) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: zhis <init|add|begin|list|get|fit|delete|import|import-jsonl> [flags]");
+        eprint!("{}", HELP);
         exit(2);
     }
     match args[0].as_str() {
+        "help" | "-h" | "--help" => print!("{}", HELP),
+        "-V" | "--version" => println!("zhis {}", env!("CARGO_PKG_VERSION")),
         "init" => cmd_init(&args[1..]),
         "add" => cmd_add(&args[1..]),
         "begin" => cmd_begin(&args[1..]),
@@ -278,7 +280,7 @@ fn main() {
         "import" => cmd_import(&args[1..]),
         "import-jsonl" => cmd_import_jsonl(&args[1..]),
         other => {
-            eprintln!("zhis: unknown command {}", other);
+            eprintln!("zhis: unknown command {}; see `zhis help`", other);
             exit(2);
         }
     }

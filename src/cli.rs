@@ -6,6 +6,35 @@ use std::process::exit;
 
 use crate::store::StoreError;
 
+pub const HELP: &str = "\
+Shell history for zsh, with each command's directory, exit status, and duration
+
+Usage: zhis <COMMAND> [flags]
+
+Commands:
+  init [-no-arrow-binds]          Print the zsh integration; use as eval \"$(zhis init)\"
+  list [-dir D] [-limit N] [-uniq]
+                                  Print entries newest first, running commands on top
+  import FILE                     Import a zsh EXTENDED_HISTORY file
+  import-jsonl [FILE]             Import JSON-lines entries (stdin if FILE is omitted)
+  help                            Print this message
+
+Called by the zsh hooks and the picker:
+  begin -pid N [-dir D] [-ts N]   Mark a command as started; command from stdin
+  add [-dir D] [-exit N] [-ms N] [-ts N] [-pid N]
+                                  Append a finished entry; command from stdin
+  get -id ID                      Print the full command of an entry
+  fit -id ID [-cols N] [-count N] Lines the preview needs; exit 1 means none
+  delete -id ID [-all]            Delete an entry, or every entry with its command
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Environment:
+  ZHIS_FILE      History file (default: ~/.local/share/zhis/history.jsonl)
+";
+
 pub struct Flags {
     values: HashMap<String, String>,
     pub positionals: Vec<String>,
@@ -20,9 +49,16 @@ impl Flags {
     }
 }
 
+#[derive(Debug)]
+enum ParseError {
+    Help,
+    Bad(String),
+}
+
 /// Parses `-name value`, `-name=value`, and `--name` forms. Bool flags
-/// (`bools`) never consume the next argument. Unknown flags are rejected.
-fn parse_flags(args: &[String], known: &[&str], bools: &[&str]) -> Result<Flags, String> {
+/// (`bools`) never consume the next argument. Unknown flags are rejected;
+/// `-h`/`--help` in flag position is a help request.
+fn parse_flags(args: &[String], known: &[&str], bools: &[&str]) -> Result<Flags, ParseError> {
     let mut values = HashMap::new();
     let mut positionals = Vec::new();
     let mut i = 0;
@@ -39,6 +75,9 @@ fn parse_flags(args: &[String], known: &[&str], bools: &[&str]) -> Result<Flags,
                     Some((n, v)) => (n.to_string(), Some(v.to_string())),
                     None => (rest.to_string(), None),
                 };
+                if name == "h" || name == "help" {
+                    return Err(ParseError::Help);
+                }
                 if bools.contains(&name.as_str()) {
                     match inline {
                         None => {
@@ -51,7 +90,10 @@ fn parse_flags(args: &[String], known: &[&str], bools: &[&str]) -> Result<Flags,
                             values.remove(&name);
                         }
                         Some(v) => {
-                            return Err(format!("invalid boolean value \"{}\" for -{}", v, name));
+                            return Err(ParseError::Bad(format!(
+                                "invalid boolean value \"{}\" for -{}",
+                                v, name
+                            )));
                         }
                     }
                     i += 1;
@@ -62,14 +104,20 @@ fn parse_flags(args: &[String], known: &[&str], bools: &[&str]) -> Result<Flags,
                     values.insert(name, args[i + 1].clone());
                     i += 2;
                 } else {
-                    return Err(format!("flag needs an argument: -{}", name));
+                    return Err(ParseError::Bad(format!(
+                        "flag needs an argument: -{}",
+                        name
+                    )));
                 }
             }
         }
     }
     for name in values.keys() {
         if !known.contains(&name.as_str()) && !bools.contains(&name.as_str()) {
-            return Err(format!("flag provided but not defined: -{}", name));
+            return Err(ParseError::Bad(format!(
+                "flag provided but not defined: -{}",
+                name
+            )));
         }
     }
     Ok(Flags {
@@ -116,7 +164,11 @@ fn parse_int(name: &str, v: &str) -> i64 {
 pub fn flags_or_die(args: &[String], known: &[&str], bools: &[&str]) -> Flags {
     match parse_flags(args, known, bools) {
         Ok(f) => f,
-        Err(e) => die_usage(&e),
+        Err(ParseError::Help) => {
+            print!("{}", HELP);
+            exit(0);
+        }
+        Err(ParseError::Bad(e)) => die_usage(&e),
     }
 }
 
@@ -146,5 +198,12 @@ mod tests {
 
         assert!(parse_flags(&["-bogus".to_string()], &["dir"], &[]).is_err());
         assert!(parse_flags(&["-dir".to_string()], &["dir"], &[]).is_err());
+        // A flag's value is never mistaken for a help request.
+        let flags = parse_flags(&["-dir".to_string(), "-h".to_string()], &["dir"], &[]).unwrap();
+        assert_eq!(flags.get("dir").unwrap(), "-h");
+        assert!(matches!(
+            parse_flags(&["--help".to_string()], &["dir"], &[]),
+            Err(ParseError::Help)
+        ));
     }
 }
