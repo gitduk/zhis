@@ -14,12 +14,12 @@ _zhis_preexec() {
 	local cmd="$1"
 	[[ "$cmd" == \ * ]] && return
 	local first="${cmd%%$'\n'*}"
-	first="${first%% *}"
+	first="${first%%[ $'\t']*}"
 	if (( ${+HIST_EXCLUDE} )) && [[ ${HIST_EXCLUDE[(ie)$first]} -le ${#HIST_EXCLUDE} ]]; then
 		return
 	fi
 	_zhis_cmd="$cmd"
-	print -r -- "$cmd" | zhis begin -pid $$ -dir "$_zhis_dir"
+	print -r -- "$cmd" | zhis begin --pid $$ --dir "$_zhis_dir"
 }
 
 # Returns $ret so later precmd hooks (e.g. the prompt) still see the real
@@ -36,11 +36,11 @@ _zhis_precmd() {
 		(( ms = elapsed * 1000 ))
 		(( start > 0 && elapsed >= 0 && ms == 0 )) && ms=1
 		(( ms < 0 )) && ms=0
-		# -ts is when the command started, not when it returned: a command that
+		# --ts is when the command started, not when it returned: a command that
 		# ran for hours belongs where the user typed it. 0 falls back to now.
 		(( ts = start ))
-		# -pid clears the in-flight record `zhis begin` wrote.
-		print -r -- "$cmd" | zhis add -pid $$ -dir "$dir" -exit $ret -ms $ms -ts $ts
+		# --pid clears the in-flight record `zhis begin` wrote.
+		print -r -- "$cmd" | zhis add --pid $$ --dir "$dir" --exit $ret --ms $ms --ts $ts
 	fi
 	return $ret
 }
@@ -53,74 +53,80 @@ precmd_functions=(_zhis_precmd ${precmd_functions:#_zhis_precmd})
 
 # $1 seeds fzf's query, so ctrl-r on a half-typed line searches for it.
 _fhistory_select() {
-	local qpwd=${(q)PWD}
 	# Row layout comes from `zhis init`; see FIELD_DELIM/ID_FIELD in render.rs.
 	local idf="{$_zhis_id_field}"
 	# Unset means no limit: never silently hide old history. Set it to cap how
 	# far back the picker loads, which also caps what a ctrl-d reload re-reads.
-	# Digits only — $lim is interpolated into the reload strings fzf runs.
+	# Digits only and bounded so it can never overflow usize in `zhis list`.
 	local -a limarg=()
-	if [[ -n "$ZHIS_LIST_LIMIT" ]]; then
+	if [[ -n "${ZHIS_LIST_LIMIT:-}" ]]; then
 		if [[ "$ZHIS_LIST_LIMIT" == <-> ]]; then
-			limarg=(-limit "$ZHIS_LIST_LIMIT")
+			local lim_digits="$ZHIS_LIST_LIMIT"
+			while [[ "$lim_digits" == 0?* ]]; do
+				lim_digits="${lim_digits#0}"
+			done
+			if (( ${#lim_digits} <= 18 )); then
+				limarg=(--limit "$ZHIS_LIST_LIMIT")
+			else
+				print -u2 "zhis: ignoring out-of-range ZHIS_LIST_LIMIT: $ZHIS_LIST_LIMIT"
+			fi
 		else
 			print -u2 "zhis: ignoring non-numeric ZHIS_LIST_LIMIT: $ZHIS_LIST_LIMIT"
 		fi
 	fi
 	# fzf needs the same flag as a string; derive it so the two cannot drift.
 	local lim="${limarg:+ ${(j: :)limarg}}"
-	# Mode lives in a file, not the prompt: the info line renders it and every
-	# reload — the first one included — reads it back, so nothing else states
-	# it. One file per picker, so two shells cannot collide. The dedupe toggle
-	# is a second file, so the two states never share a format.
-	local mfile ufile
+	# Mode and dedupe state live in per-picker temp files so two shells cannot
+	# collide. All paths reach fzf's --bind commands via env vars rather than
+	# action-string interpolation, because fzf splits actions on `)+` without
+	# honoring POSIX quotes.
+	local mfile ufile="" id=""
 	mfile=$(mktemp "${TMPDIR:-/tmp}/zhis-mode.XXXXXX") || return
-	print -r -- dir > "$mfile"
-	ufile=$(mktemp "${TMPDIR:-/tmp}/zhis-uniq.XXXXXX") || return
-	print -r -- on > "$ufile"
-	local qm=${(q)mfile}
-	local qu=${(q)ufile}
-	local mread="IFS= read -r m < $qm"
-	local uread="IFS= read -r u < $qu"
-	# $ua carries -uniq into list when the dedupe view is on; reload reads both
-	# files, so a toggle applies to every subsequent reload.
-	local reload="$mread; $uread; ua=; [ \"\$u\" = on ] && ua=-uniq; if [ \"\$m\" = dir ]; then zhis list$lim \$ua -dir $qpwd; else zhis list$lim \$ua; fi"
-	local flip="$mread; if [ \"\$m\" = dir ]; then echo global > $qm; else echo dir > $qm; fi"
-	local uflip="$uread; if [ \"\$u\" = on ]; then echo off > $qu; else echo on > $qu; fi"
-	# $FZF_INFO is the match counter fzf would have drawn on its own.
-	local info="$mread; $uread; s=; [ \"\$u\" = on ] && s=/uniq; printf '%s %s%s' \"\$FZF_INFO\" \"\$m\" \"\$s\""
-	# The off-switch, not the per-row decision, persists across sessions.
-	local pstate="${XDG_STATE_HOME:-$HOME/.local/state}/zhis/preview-hidden"
-	mkdir -p "${pstate:h}"
-	local qstate=${(q)pstate}
-	# Starts hidden: the first focus event decides whether this row needs it.
-	local pwin="up,1,wrap,noinfo,hidden"
-	local off="change-preview-window(up,1,wrap,noinfo,hidden)"
-	# `fit` sizes the window, exits 1 for a row needing no preview, counts
-	# columns not chars, and -count passes {5} for the real " ×N" width.
-	local cntf={5}
-	local fit="[ -f $qstate ] && { echo \"$off\"; exit; }; n=\$(zhis fit -id $idf -cols \"\$FZF_COLUMNS\" -count $cntf) || { echo \"$off\"; exit; }; echo \"change-preview-window(up,\$n,wrap,noinfo)\""
-	local id
-	# Clear the user's fzf defaults so zhis renders the same on every machine.
-	id=$(FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= \
-		fzf --ansi --tiebreak=index --query="$1" \
-			--tabstop=1 --delimiter="$_zhis_delim" --with-nth="$_zhis_with_nth" \
-			--info-command="$info" \
-			--preview="zhis get -id $idf" --preview-window=$pwin \
-			--preview-border=rounded --preview-wrap-sign="" \
-			--bind "start:reload($reload)" \
-			--bind "tab:accept" \
-			--bind "ctrl-/:execute-silent(if [ -f $qstate ]; then rm -f $qstate; else touch $qstate; fi)+transform:$fit" \
-			--bind "ctrl-r:execute-silent($flip)+reload($reload)" \
-			--bind "ctrl-u:execute-silent($uflip)+reload($reload)" \
-			--bind "focus:transform:$fit" \
-			--bind "resize:transform:$fit" \
-			--bind "ctrl-d:execute-silent(zhis delete -id $idf)+reload($reload)" \
-			--bind "ctrl-x:execute-silent(zhis delete -id $idf -all)+reload($reload)" \
-			< /dev/null |
-		cut -d"$_zhis_delim" -f"$_zhis_id_field")
-	rm -f "$mfile" "$ufile"
-	[[ -n "$id" ]] && zhis get -id "$id"
+	{
+		print -r -- dir > "$mfile" || return
+		ufile=$(mktemp "${TMPDIR:-/tmp}/zhis-uniq.XXXXXX") || return
+		print -r -- on > "$ufile" || return
+		local mread='IFS= read -r m < "$_ZHIS_MFILE"'
+		local uread='IFS= read -r u < "$_ZHIS_UFILE"'
+		local reload="$mread; $uread; ua=; [ \"\$u\" = on ] && ua=--uniq; if [ \"\$m\" = dir ]; then zhis list$lim \$ua --dir \"\$_ZHIS_PWD\"; else zhis list$lim \$ua; fi"
+		local flip="$mread; if [ \"\$m\" = dir ]; then echo global > \"\$_ZHIS_MFILE\"; else echo dir > \"\$_ZHIS_MFILE\"; fi"
+		local uflip="$uread; if [ \"\$u\" = on ]; then echo off > \"\$_ZHIS_UFILE\"; else echo on > \"\$_ZHIS_UFILE\"; fi"
+		# $FZF_INFO is the match counter fzf would have drawn on its own.
+		local info="$mread; $uread; s=; [ \"\$u\" = on ] && s=/uniq; printf '%s %s%s' \"\$FZF_INFO\" \"\$m\" \"\$s\""
+		# The off-switch, not the per-row decision, persists across sessions.
+		local pstate="${XDG_STATE_HOME:-$HOME/.local/state}/zhis/preview-hidden"
+		mkdir -p "${pstate:h}" || return
+		# Starts hidden: the first focus event decides whether this row needs it.
+		local pwin="up,1,wrap,noinfo,hidden"
+		local off="change-preview-window(up,1,wrap,noinfo,hidden)"
+		# `fit` sizes the window, exits 1 for a row needing no preview, counts
+		# columns not chars, and --count passes {5} for the real " ×N" width.
+		local cntf={5}
+		local fit='[ -f "$_ZHIS_PSTATE" ] && { echo "'"$off"'"; exit; }; n=$(zhis fit --id '"$idf"' --cols "$FZF_COLUMNS" --count '"$cntf"') || { echo "'"$off"'"; exit; }; echo "change-preview-window(up,$n,wrap,noinfo)"'
+		# Clear the user's fzf defaults so zhis renders the same on every machine.
+		id=$(_ZHIS_PWD="$PWD" _ZHIS_MFILE="$mfile" _ZHIS_UFILE="$ufile" _ZHIS_PSTATE="$pstate" \
+			FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= \
+			fzf --ansi --tiebreak=index --query="$1" \
+				--tabstop=1 --delimiter="$_zhis_delim" --with-nth="$_zhis_with_nth" \
+				--info-command="$info" \
+				--preview="zhis get --id $idf" --preview-window=$pwin \
+				--preview-border=rounded --preview-wrap-sign="" \
+				--bind "start:reload($reload)" \
+				--bind "tab:accept" \
+				--bind 'ctrl-/:execute-silent(if [ -f "$_ZHIS_PSTATE" ]; then rm -f "$_ZHIS_PSTATE"; else touch "$_ZHIS_PSTATE"; fi)+transform:'"$fit" \
+				--bind "ctrl-r:execute-silent($flip)+reload($reload)" \
+				--bind "ctrl-u:execute-silent($uflip)+reload($reload)" \
+				--bind "focus:transform:$fit" \
+				--bind "resize:transform:$fit" \
+				--bind "ctrl-d:execute-silent(zhis delete --id $idf)+reload($reload)" \
+				--bind "ctrl-x:execute-silent(zhis delete --id $idf --all)+reload($reload)" \
+				< /dev/null |
+			cut -d"$_zhis_delim" -f"$_zhis_id_field")
+	} always {
+		[[ -n "$mfile" ]] && rm -f "$mfile"
+		[[ -n "$ufile" ]] && rm -f "$ufile"
+	}
+	[[ -n "$id" ]] && zhis get --id "$id"
 }
 
 _fhistory_widget() {

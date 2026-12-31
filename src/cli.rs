@@ -1,182 +1,146 @@
-//! Minimal Go-style flag parsing, and the two ways a command dies: a usage
-//! error (exit 2) or a store error (exit 1).
+//! Command-line interface parsed with `clap`, plus the exit helpers shared by
+//! every command: exit 1 for store failures and exit 2 for usage errors.
 
-use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::exit;
+
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::store::StoreError;
 
-pub const HELP: &str = "\
-Shell history for zsh, with each command's directory, exit status, and duration
-
-Usage: zhis <COMMAND> [flags]
-
-Commands:
-  init [-no-arrow-binds]          Print the zsh integration; use as eval \"$(zhis init)\"
-  list [-dir D] [-limit N] [-uniq]
-                                  Print entries newest first, running commands on top
-  import FILE                     Import a zsh EXTENDED_HISTORY file
-  import-jsonl [FILE]             Import JSON-lines entries (stdin if FILE is omitted)
-  help                            Print this message
-
-Called by the zsh hooks and the picker:
-  begin -pid N [-dir D] [-ts N]   Mark a command as started; command from stdin
-  add [-dir D] [-exit N] [-ms N] [-ts N] [-pid N]
-                                  Append a finished entry; command from stdin
-  get -id ID                      Print the full command of an entry
-  fit -id ID [-cols N] [-count N] Lines the preview needs; exit 1 means none
-  delete -id ID [-all]            Delete an entry, or every entry with its command
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version
-
+const ENV_HELP: &str = "\
 Environment:
-  ZHIS_FILE      History file (default: ~/.local/share/zhis/history.jsonl)
-";
+  ZHIS_FILE        History file (default: ~/.local/share/zhis/history.jsonl)
+  ZHIS_LIST_LIMIT  Max rows loaded by the zsh picker (unset means unlimited)
+  XDG_STATE_HOME   Parent dir for zhis/preview-hidden (default: ~/.local/state)";
 
-pub struct Flags {
-    values: HashMap<String, String>,
-    pub positionals: Vec<String>,
+#[derive(Debug, Parser)]
+#[command(
+    name = "zhis",
+    version,
+    about = "Shell history for zsh, with each command's directory, exit status, and duration",
+    after_help = ENV_HELP
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
 }
 
-impl Flags {
-    pub fn get(&self, name: &str) -> Option<&String> {
-        self.values.get(name)
-    }
-    pub fn has(&self, name: &str) -> bool {
-        self.values.contains_key(name)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Shell {
+    Zsh,
 }
 
-#[derive(Debug)]
-enum ParseError {
-    Help,
-    Bad(String),
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Print the shell integration script; use as `eval "$(zhis init)"`
+    Init {
+        /// Target shell
+        #[arg(value_enum, default_value_t = Shell::Zsh)]
+        shell: Shell,
+        /// Keep default up/down arrow bindings instead of opening the picker
+        #[arg(long)]
+        no_arrow_binds: bool,
+    },
+    /// Print entries newest first, with running commands on top
+    List {
+        /// Restrict results to commands run in this exact directory
+        #[arg(short, long, allow_hyphen_values = true)]
+        dir: Option<String>,
+        /// Max rows to return (`0` means unlimited)
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Collapse consecutive runs of identical commands to their newest entry
+        #[arg(short, long)]
+        uniq: bool,
+    },
+    /// Import a zsh `EXTENDED_HISTORY` file
+    Import {
+        /// Path to the zsh history file
+        file: PathBuf,
+    },
+    /// Import newline-delimited JSON entries (reads stdin if FILE is omitted)
+    ImportJsonl {
+        /// Path to the JSONL file
+        file: Option<PathBuf>,
+    },
+    /// [hook] Mark a command as started; reads command from stdin
+    Begin {
+        /// Calling shell's process id (`$$`)
+        #[arg(long, value_parser = parse_positive_pid)]
+        pid: i32,
+        /// Working directory when the command started
+        #[arg(short, long, allow_hyphen_values = true, default_value = "")]
+        dir: String,
+        /// Unix start timestamp in seconds (defaults to now)
+        #[arg(long)]
+        ts: Option<i64>,
+    },
+    /// [hook] Append a finished entry; reads command from stdin
+    Add {
+        /// Working directory when the command started
+        #[arg(short, long, allow_hyphen_values = true, default_value = "")]
+        dir: String,
+        /// Command exit status (negative or omitted means unknown)
+        #[arg(long, allow_hyphen_values = true)]
+        exit: Option<i64>,
+        /// Command duration in milliseconds
+        #[arg(long, allow_hyphen_values = true)]
+        ms: Option<i64>,
+        /// Unix start timestamp in seconds (`0` or omitted defaults to now)
+        #[arg(long, allow_hyphen_values = true)]
+        ts: Option<i64>,
+        /// Calling shell's process id (`$$`), cleared from `inflight/`
+        #[arg(long, allow_hyphen_values = true)]
+        pid: Option<i64>,
+    },
+    /// [picker] Print the full command for an entry
+    Get {
+        /// Entry ID emitted by `zhis list`
+        #[arg(long, allow_hyphen_values = true)]
+        id: String,
+    },
+    /// [picker] Print lines the preview needs; exit 1 means show no preview
+    Fit {
+        /// Entry ID emitted by `zhis list`
+        #[arg(long, allow_hyphen_values = true)]
+        id: String,
+        /// Terminal width in columns (empty or small values fall back to 80)
+        #[arg(long)]
+        cols: Option<String>,
+        /// Folded row count field (e.g. `×2` or `2`)
+        #[arg(long)]
+        count: Option<String>,
+    },
+    /// [picker] Delete an entry, or every entry with the same command
+    Delete {
+        /// Entry ID emitted by `zhis list`
+        #[arg(long, allow_hyphen_values = true)]
+        id: String,
+        /// Delete every stored entry whose command matches
+        #[arg(long)]
+        all: bool,
+    },
 }
 
-/// Parses `-name value`, `-name=value`, and `--name` forms. Bool flags
-/// (`bools`) never consume the next argument. Unknown flags are rejected;
-/// `-h`/`--help` in flag position is a help request.
-fn parse_flags(args: &[String], known: &[&str], bools: &[&str]) -> Result<Flags, ParseError> {
-    let mut values = HashMap::new();
-    let mut positionals = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        let rest = strip_dashes(arg);
-        match rest {
-            None => {
-                positionals.push(arg.clone());
-                i += 1;
-            }
-            Some(rest) => {
-                let (name, inline) = match rest.split_once('=') {
-                    Some((n, v)) => (n.to_string(), Some(v.to_string())),
-                    None => (rest.to_string(), None),
-                };
-                if name == "h" || name == "help" {
-                    return Err(ParseError::Help);
-                }
-                if bools.contains(&name.as_str()) {
-                    match inline {
-                        None => {
-                            values.insert(name, "true".to_string());
-                        }
-                        Some(v) if v == "true" => {
-                            values.insert(name, v);
-                        }
-                        Some(v) if v == "false" => {
-                            values.remove(&name);
-                        }
-                        Some(v) => {
-                            return Err(ParseError::Bad(format!(
-                                "invalid boolean value \"{}\" for -{}",
-                                v, name
-                            )));
-                        }
-                    }
-                    i += 1;
-                } else if let Some(v) = inline {
-                    values.insert(name, v);
-                    i += 1;
-                } else if i + 1 < args.len() {
-                    values.insert(name, args[i + 1].clone());
-                    i += 2;
-                } else {
-                    return Err(ParseError::Bad(format!(
-                        "flag needs an argument: -{}",
-                        name
-                    )));
-                }
-            }
-        }
+fn parse_positive_pid(s: &str) -> Result<i32, String> {
+    let pid = s
+        .parse::<i32>()
+        .map_err(|_| format!("invalid process id \"{s}\""))?;
+    if pid <= 0 {
+        return Err(format!("process id must be positive, got {pid}"));
     }
-    for name in values.keys() {
-        if !known.contains(&name.as_str()) && !bools.contains(&name.as_str()) {
-            return Err(ParseError::Bad(format!(
-                "flag provided but not defined: -{}",
-                name
-            )));
-        }
-    }
-    Ok(Flags {
-        values,
-        positionals,
-    })
-}
-
-fn strip_dashes(arg: &str) -> Option<&str> {
-    if let Some(rest) = arg.strip_prefix("--") {
-        if !rest.is_empty() {
-            return Some(rest);
-        }
-        return None;
-    }
-    if let Some(rest) = arg.strip_prefix('-') {
-        if !rest.is_empty() {
-            return Some(rest);
-        }
-    }
-    None
+    Ok(pid)
 }
 
 pub fn die_err(e: &StoreError) -> ! {
-    eprintln!("zhis: {}", e);
+    eprintln!("zhis: {e}");
     exit(1);
 }
 
 pub fn die_usage(msg: &str) -> ! {
-    eprintln!("{}", msg);
+    eprintln!("zhis: {msg}");
     exit(2);
-}
-
-fn parse_int(name: &str, v: &str) -> i64 {
-    match v.parse::<i64>() {
-        Ok(n) => n,
-        Err(_) => {
-            eprintln!("invalid value \"{}\" for flag -{}: parse error", v, name);
-            exit(2);
-        }
-    }
-}
-
-pub fn flags_or_die(args: &[String], known: &[&str], bools: &[&str]) -> Flags {
-    match parse_flags(args, known, bools) {
-        Ok(f) => f,
-        Err(ParseError::Help) => {
-            print!("{}", HELP);
-            exit(0);
-        }
-        Err(ParseError::Bad(e)) => die_usage(&e),
-    }
-}
-
-pub fn int_flag(flags: &Flags, name: &str, default: i64) -> i64 {
-    match flags.get(name) {
-        Some(v) => parse_int(name, v),
-        None => default,
-    }
 }
 
 #[cfg(test)]
@@ -184,26 +148,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flag_parsing() {
-        let args: Vec<String> = ["-dir", "/tmp", "-exit=3", "--ms", "250", "-all"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let flags = parse_flags(&args, &["dir", "exit", "ms"], &["all"]).unwrap();
-        assert_eq!(flags.get("dir").unwrap(), "/tmp");
-        assert_eq!(flags.get("exit").unwrap(), "3");
-        assert_eq!(flags.get("ms").unwrap(), "250");
-        assert!(flags.has("all"));
-        assert!(flags.positionals.is_empty());
+    fn parses_standard_flags_and_defaults() {
+        let cli = Cli::try_parse_from(["zhis", "list", "-d", "/tmp", "-n", "25", "-u"]).unwrap();
+        match cli.command {
+            Commands::List { dir, limit, uniq } => {
+                assert_eq!(dir.as_deref(), Some("/tmp"));
+                assert_eq!(limit, Some(25));
+                assert!(uniq);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
-        assert!(parse_flags(&["-bogus".to_string()], &["dir"], &[]).is_err());
-        assert!(parse_flags(&["-dir".to_string()], &["dir"], &[]).is_err());
-        // A flag's value is never mistaken for a help request.
-        let flags = parse_flags(&["-dir".to_string(), "-h".to_string()], &["dir"], &[]).unwrap();
-        assert_eq!(flags.get("dir").unwrap(), "-h");
+        let cli = Cli::try_parse_from(["zhis", "init"]).unwrap();
         assert!(matches!(
-            parse_flags(&["--help".to_string()], &["dir"], &[]),
-            Err(ParseError::Help)
+            cli.command,
+            Commands::Init {
+                shell: Shell::Zsh,
+                no_arrow_binds: false
+            }
         ));
+
+        let cli = Cli::try_parse_from(["zhis", "init", "zsh", "--no-arrow-binds"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Init {
+                shell: Shell::Zsh,
+                no_arrow_binds: true
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_id_and_extra_positionals() {
+        assert!(Cli::try_parse_from(["zhis", "get"]).is_err());
+        assert!(Cli::try_parse_from(["zhis", "fit"]).is_err());
+        assert!(Cli::try_parse_from(["zhis", "delete"]).is_err());
+        assert!(Cli::try_parse_from(["zhis", "list", "extra"]).is_err());
+        assert!(Cli::try_parse_from(["zhis", "begin", "--pid", "0"]).is_err());
+    }
+
+    #[test]
+    fn allows_double_dash_and_negative_exit_status() {
+        let cli = Cli::try_parse_from(["zhis", "import", "--", "-hist"]).unwrap();
+        match cli.command {
+            Commands::Import { file } => assert_eq!(file, PathBuf::from("-hist")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["zhis", "add", "--dir", "/tmp", "--exit", "-1"]).unwrap();
+        match cli.command {
+            Commands::Add { exit, .. } => assert_eq!(exit, Some(-1)),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

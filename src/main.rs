@@ -1,8 +1,6 @@
-// zhis is a shell history store with per-entry directory and exit status.
-// Entries are appended as JSON lines. fzf provides the UI, wired up by the
-// zsh integration that `zhis init` emits.
-//
-// This is a Rust port of github.com/overflowy/zhist.
+//! zhis is a plain-text shell history store for zsh with per-entry directory,
+//! exit status, and duration. Entries are appended as JSON lines and fzf
+//! provides the interactive picker via `zhis init`.
 
 mod cli;
 mod import;
@@ -16,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cli::{die_err, die_usage, flags_or_die, int_flag, HELP};
+use clap::Parser;
+
+use cli::{die_err, die_usage, Cli, Commands, Shell};
 use import::{import_history, import_jsonl};
 use render::{format_row, format_running_row, preview_lines, zsh_layout_vars};
 use store::{Entry, Query, Store, StoreError};
@@ -25,28 +25,27 @@ use store::{Entry, Query, Store, StoreError};
 const ZSH_INIT: &str = include_str!("../zsh/init.zsh");
 const ZSH_ARROW_BINDS: &str = include_str!("../zsh/arrows.zsh");
 
-fn data_path() -> std::path::PathBuf {
+fn data_path() -> PathBuf {
     if let Ok(p) = std::env::var("ZHIS_FILE") {
         if !p.is_empty() {
-            return std::path::PathBuf::from(p);
+            return PathBuf::from(p);
         }
     }
     match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() => {
-            std::path::PathBuf::from(home).join(".local/share/zhis/history.jsonl")
-        }
-        _ => die_usage("zhis: $HOME is not set; set $ZHIS_FILE instead"),
+        Ok(home) if !home.is_empty() => PathBuf::from(home).join(".local/share/zhis/history.jsonl"),
+        _ => die_usage("$HOME is not set; set $ZHIS_FILE instead"),
     }
 }
 
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
         .unwrap_or(0)
 }
 
-/// The piped command text; None for a blank or whitespace-only read.
+/// The piped command text; `None` for a blank or whitespace-only read.
 fn read_piped_cmd() -> Option<String> {
     let mut raw = Vec::new();
     let _ = io::stdin().lock().read_to_end(&mut raw);
@@ -56,37 +55,43 @@ fn read_piped_cmd() -> Option<String> {
     (!cmd.trim().is_empty()).then_some(cmd)
 }
 
-fn ts_or_now(ts: i64) -> i64 {
-    if ts != 0 {
-        ts
-    } else {
-        unix_now()
-    }
+fn ts_or_now(ts: Option<i64>) -> i64 {
+    ts.filter(|&t| t != 0).unwrap_or_else(unix_now)
 }
 
-fn cmd_add(args: &[String]) {
-    let flags = flags_or_die(args, &["dir", "exit", "ts", "ms", "pid"], &[]);
-    let dir = flags.get("dir").cloned().unwrap_or_default();
-    let exit_status = int_flag(&flags, "exit", -1);
-    let ts = int_flag(&flags, "ts", 0);
-    let ms = int_flag(&flags, "ms", 0);
+/// Converts the caller's shell pid (`$$`) for `add`, warning and returning
+/// `None` if out of range: `history.jsonl` is the system of record, so `add`
+/// must not lose an entry over the in-flight bookkeeping flag.
+fn usable_pid(raw: Option<i64>) -> Option<i32> {
+    let raw = raw?;
+    if let Some(pid) = i32::try_from(raw).ok().filter(|&p| p > 0) {
+        return Some(pid);
+    }
+    eprintln!("zhis: ignoring --pid: not a usable process id");
+    None
+}
 
+fn cmd_add(
+    dir: String,
+    exit_status: Option<i64>,
+    ms: Option<i64>,
+    ts: Option<i64>,
+    pid: Option<i64>,
+) {
     let Some(cmd) = read_piped_cmd() else {
         return;
     };
-    let t = ts_or_now(ts);
-    let m = ms.max(0);
     let entry = Entry {
-        t,
+        t: ts_or_now(ts),
         d: dir,
-        x: exit_status,
+        x: exit_status.unwrap_or(-1),
         c: cmd,
-        m,
+        m: ms.unwrap_or(0).max(0),
     };
     let path = data_path();
     // Clear first: the command has finished either way, and a store error must
     // not strand a record that would then show as still running.
-    if let Some(pid) = pid_flag(&flags) {
+    if let Some(pid) = usable_pid(pid) {
         inflight::end(&path, pid);
     }
     if let Err(e) = Store::new(path).append(&[entry]) {
@@ -94,53 +99,24 @@ fn cmd_add(args: &[String]) {
     }
 }
 
-/// Records a command as started. Paired with the `-pid` on `add`, which clears
-/// it again; see the preexec hook in zsh/init.zsh.
-fn cmd_begin(args: &[String]) {
-    let flags = flags_or_die(args, &["dir", "ts", "pid"], &[]);
-    let dir = flags.get("dir").cloned().unwrap_or_default();
-    let ts = int_flag(&flags, "ts", 0);
-    let pid = match pid_flag(&flags) {
-        Some(p) => p,
-        None => die_usage("usage: zhis begin -pid N [-dir D] [-ts N]"),
-    };
-
+/// Records a command as started. Paired with `--pid` on `add`, which clears
+/// it again; see the preexec hook in `zsh/init.zsh`.
+fn cmd_begin(pid: i32, dir: String, ts: Option<i64>) {
     let Some(cmd) = read_piped_cmd() else {
         return;
     };
     inflight::begin(&data_path(), pid, dir, cmd, ts_or_now(ts));
 }
 
-/// The shell's own pid (`$$`), which is not this process's — `zhis` runs as a
-/// child of the hook, so the caller must pass it. An unusable value warns and
-/// reads as absent: history.jsonl is the system of record, and `add` must not
-/// lose an entry over the in-flight bookkeeping flag.
-fn pid_flag(flags: &cli::Flags) -> Option<i32> {
-    if !flags.has("pid") {
-        return None;
-    }
-    match i32::try_from(int_flag(flags, "pid", 0)) {
-        Ok(p) if p > 0 => Some(p),
-        _ => {
-            eprintln!("zhis: ignoring -pid: not a usable process id");
-            None
-        }
-    }
-}
-
-fn cmd_list(args: &[String]) {
-    let flags = flags_or_die(args, &["dir", "limit"], &["uniq"]);
-    let dir = flags.get("dir").cloned().unwrap_or_default();
-    let limit = int_flag(&flags, "limit", 0);
+fn cmd_list(dir: Option<String>, limit: Option<usize>, uniq: bool) {
     let query = Query {
-        dir: (!dir.is_empty()).then_some(dir),
-        // A non-positive limit means unrestricted, so `-limit 0` can turn it
-        // off without the caller special-casing the flag away.
-        limit: (limit > 0).then_some(limit as usize),
-        uniq: flags.has("uniq"),
+        dir: dir.filter(|d| !d.is_empty()),
+        // `0` means unrestricted so callers can pass `--limit 0` unconditionally.
+        limit: limit.filter(|&n| n > 0),
+        uniq,
     };
     let path = data_path();
-    // Deliberately outside `-limit`: what is running now is what the user most
+    // Deliberately outside `--limit`: what is running now is what the user most
     // wants to see, and there are only ever as many as there are live shells.
     let running = inflight::rows(&path, query.dir.as_deref());
     let rows = match Store::new(path).query(&query) {
@@ -154,8 +130,6 @@ fn cmd_list(args: &[String]) {
     for row in &running {
         writeln!(w, "{}", format_running_row(row, now)).ok();
     }
-    // Repeated runs each get a row; the picker stays faithful to what the
-    // user did.
     for row in &rows {
         writeln!(w, "{}", format_row(row, now)).ok();
     }
@@ -163,7 +137,7 @@ fn cmd_list(args: &[String]) {
 }
 
 /// The command an id names, whether it is a finished entry or a live one.
-/// None for an id the store no longer holds; callers exit 1 on it, which is
+/// `None` for an id the store no longer holds; callers exit 1 on it, which is
 /// how the picker learns a row went away under it.
 fn command_for_id(path: PathBuf, id: &str) -> Option<String> {
     if inflight::parse_id(id).is_some() {
@@ -176,112 +150,96 @@ fn command_for_id(path: PathBuf, id: &str) -> Option<String> {
     }
 }
 
-fn cmd_get(args: &[String]) {
-    let flags = flags_or_die(args, &["id"], &[]);
-    let id = flags.get("id").cloned().unwrap_or_default();
-    match command_for_id(data_path(), &id) {
-        Some(cmd) => println!("{}", cmd),
+fn cmd_get(id: &str) {
+    match command_for_id(data_path(), id) {
+        Some(cmd) => println!("{cmd}"),
         None => exit(1),
     }
 }
 
 /// How tall a preview the picker must open for a row, asked on every focus;
-/// see the fit transform in zsh/init.zsh. Exit 1 means "show no preview".
-/// -count is the folded row's " ×N" field; the picker passes {5}, which
+/// see the fit transform in `zsh/init.zsh`. Exit 1 means "show no preview".
+/// `--count` is the folded row's `" ×N"` field; the picker passes `{5}`, which
 /// fzf hands over with ANSI stripped and the space trimmed.
-fn cmd_fit(args: &[String]) {
-    let flags = flags_or_die(args, &["id", "cols", "count"], &[]);
-    let id = flags.get("id").cloned().unwrap_or_default();
-    // Not int_flag: an empty $FZF_COLUMNS is a fallback, not a usage error.
-    let cols = flags
-        .get("cols")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    let count = flags
-        .get("count")
+fn cmd_fit(id: &str, cols: Option<&str>, count: Option<&str>) {
+    let cols = cols.and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let count = count
         .and_then(|v| {
             let v = v.trim();
             v.strip_prefix('×').unwrap_or(v).parse::<usize>().ok()
         })
         .unwrap_or(0);
-    match command_for_id(data_path(), &id).and_then(|cmd| preview_lines(&cmd, cols, count)) {
-        Some(n) => println!("{}", n),
+    match command_for_id(data_path(), id).and_then(|cmd| preview_lines(&cmd, cols, count)) {
+        Some(n) => println!("{n}"),
         None => exit(1),
     }
 }
 
-fn cmd_delete(args: &[String]) {
-    let flags = flags_or_die(args, &["id"], &["all"]);
-    let id = flags.get("id").cloned().unwrap_or_default();
+fn cmd_delete(id: &str, all: bool) {
     // A running command is not the picker's to delete: the record clears itself
     // when the command ends, and removing it would not stop the process.
-    if inflight::parse_id(&id).is_some() {
+    if inflight::parse_id(id).is_some() {
         return;
     }
-    let all = flags.has("all");
-    if let Err(e) = Store::new(data_path()).delete(&id, all) {
+    if let Err(e) = Store::new(data_path()).delete(id, all) {
         die_err(&e);
     }
 }
 
-fn cmd_import(args: &[String]) {
-    let flags = flags_or_die(args, &[], &[]);
-    if flags.positionals.len() != 1 {
-        eprintln!("usage: zhis import <zsh_history_file>");
-        exit(2);
-    }
-    let n = match import_history(Path::new(&flags.positionals[0]), &Store::new(data_path())) {
+fn cmd_import(file: &Path) {
+    let n = match import_history(file, &Store::new(data_path())) {
         Ok(n) => n,
         Err(e) => die_err(&e),
     };
-    println!("imported {} entries", n);
+    println!("imported {n} entries");
 }
 
-fn cmd_import_jsonl(args: &[String]) {
-    let flags = flags_or_die(args, &[], &[]);
+fn cmd_import_jsonl(file: Option<&Path>) {
     let store = Store::new(data_path());
-    let result = match flags.positionals.first() {
+    let result = match file {
         Some(path) => File::open(path)
             .map_err(StoreError::from)
             .and_then(|f| import_jsonl(io::BufReader::new(f), &store)),
         None => import_jsonl(io::BufReader::new(io::stdin().lock()), &store),
     };
     match result {
-        Ok(n) => println!("imported {} entries", n),
+        Ok(n) => println!("imported {n} entries"),
         Err(e) => die_err(&e),
     }
 }
 
-fn cmd_init(args: &[String]) {
-    let flags = flags_or_die(args, &[], &["no-arrow-binds"]);
-    print!("{}", zsh_layout_vars());
-    print!("{}", ZSH_INIT);
-    if !flags.has("no-arrow-binds") {
-        print!("{}", ZSH_ARROW_BINDS);
+fn cmd_init(shell: Shell, no_arrow_binds: bool) {
+    match shell {
+        Shell::Zsh => {
+            print!("{}", zsh_layout_vars());
+            print!("{ZSH_INIT}");
+            if !no_arrow_binds {
+                print!("{ZSH_ARROW_BINDS}");
+            }
+        }
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        eprint!("{}", HELP);
-        exit(2);
-    }
-    match args[0].as_str() {
-        "help" | "-h" | "--help" => print!("{}", HELP),
-        "-V" | "--version" => println!("zhis {}", env!("CARGO_PKG_VERSION")),
-        "init" => cmd_init(&args[1..]),
-        "add" => cmd_add(&args[1..]),
-        "begin" => cmd_begin(&args[1..]),
-        "list" => cmd_list(&args[1..]),
-        "get" => cmd_get(&args[1..]),
-        "fit" => cmd_fit(&args[1..]),
-        "delete" => cmd_delete(&args[1..]),
-        "import" => cmd_import(&args[1..]),
-        "import-jsonl" => cmd_import_jsonl(&args[1..]),
-        other => {
-            eprintln!("zhis: unknown command {}; see `zhis help`", other);
-            exit(2);
-        }
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Init {
+            shell,
+            no_arrow_binds,
+        } => cmd_init(shell, no_arrow_binds),
+        Commands::List { dir, limit, uniq } => cmd_list(dir, limit, uniq),
+        Commands::Import { file } => cmd_import(&file),
+        Commands::ImportJsonl { file } => cmd_import_jsonl(file.as_deref()),
+        Commands::Begin { pid, dir, ts } => cmd_begin(pid, dir, ts),
+        Commands::Add {
+            dir,
+            exit,
+            ms,
+            ts,
+            pid,
+        } => cmd_add(dir, exit, ms, ts, pid),
+        Commands::Get { id } => cmd_get(&id),
+        Commands::Fit { id, cols, count } => cmd_fit(&id, cols.as_deref(), count.as_deref()),
+        Commands::Delete { id, all } => cmd_delete(&id, all),
     }
 }

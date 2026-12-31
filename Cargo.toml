@@ -3,10 +3,12 @@ name = "zhis"
 version = "0.8.6"
 repository = "https://github.com/gitduk/zhis"
 edition = "2021"
-description = "A shell history tool for zsh, written in Rust. Records every command with its working directory, exit status, and duration."
+rust-version = "1.89"
+description = "A fast, plain-text shell history tool for zsh. Records every command with its working directory, exit status, and duration."
 license = "MIT"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 # kill(pid, 0) to tell a live shell from one that died mid-command.
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -16,6 +18,22 @@ unicode-width = "0.2.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+doc_markdown = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+missing_safety_doc = "warn"
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+undocumented_unsafe_blocks = "warn"
+uninlined_format_args = "warn"
 
 [profile.release]
 strip = true

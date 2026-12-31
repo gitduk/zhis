@@ -1,5 +1,5 @@
 //! Commands that have started but not finished: one file per shell, named by
-//! that shell's pid. The record hook writes history.jsonl from `precmd`, which
+//! that shell's pid. The record hook writes `history.jsonl` from `precmd`, which
 //! only runs once a command returns, so without this a long-running foreground
 //! command is invisible to every other shell until it exits.
 //!
@@ -40,24 +40,28 @@ fn dir_for(data_path: &Path) -> PathBuf {
 }
 
 fn file_for(data_path: &Path, pid: i32) -> PathBuf {
-    dir_for(data_path).join(format!("{}.json", pid))
+    dir_for(data_path).join(format!("{pid}.json"))
 }
 
 pub fn make_id(pid: i32) -> String {
-    format!("{}{}", ID_SIGIL, pid)
+    format!("{ID_SIGIL}{pid}")
 }
 
-/// The pid an in-flight id names, or None for anything else — including every
-/// `Store` id, which is what keeps `get` and `delete` routing correctly.
+/// The positive pid an in-flight id names, or `None` for anything else —
+/// including signed values like `@+123` and every `Store` id.
 pub fn parse_id(id: &str) -> Option<i32> {
-    id.strip_prefix(ID_SIGIL)?.parse::<i32>().ok()
+    let digits = id.strip_prefix(ID_SIGIL)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<i32>().ok().filter(|&pid| pid > 0)
 }
 
-/// Does a process with this pid exist? EPERM means it exists but is not ours,
+/// Does a process with this pid exist? `EPERM` means it exists but is not ours,
 /// which still answers the question.
 fn alive(pid: i32) -> bool {
-    // Not just a range check: 0 means "every process in my group" and -1 means
-    // "every process I may signal", so a junk file name must never reach kill.
+    // 0 means "every process in my group" and -1 means "every process I may
+    // signal", so a junk file name must never reach kill.
     if pid <= 0 {
         return false;
     }
@@ -72,15 +76,15 @@ fn alive(pid: i32) -> bool {
 /// Records the command `pid`'s shell just started.
 ///
 /// Best-effort by design: every error is swallowed. This runs from `preexec`,
-/// before every single command, and history.jsonl remains the system of
+/// before every single command, and `history.jsonl` remains the system of
 /// record — a diagnostic printed here would land in front of the user's own
 /// output on every prompt, which is a worse failure than a picker that misses
 /// a running command.
 pub fn begin(data_path: &Path, pid: i32, dir: String, cmd: String, t: i64) {
-    let _ = write_record(data_path, pid, Record { t, d: dir, c: cmd });
+    let _ = write_record(data_path, pid, &Record { t, d: dir, c: cmd });
 }
 
-fn write_record(data_path: &Path, pid: i32, rec: Record) -> std::io::Result<()> {
+fn write_record(data_path: &Path, pid: i32, rec: &Record) -> std::io::Result<()> {
     let dir = dir_for(data_path);
     fs::create_dir_all(&dir)?;
     // create_dir_all leaves the umask's bits; an existing tree keeps its own.
@@ -88,10 +92,10 @@ fn write_record(data_path: &Path, pid: i32, rec: Record) -> std::io::Result<()> 
         fs::set_permissions(&dir, fs::Permissions::from_mode(m))?;
     }
 
-    let encoded = serde_json::to_vec(&rec).map_err(std::io::Error::other)?;
+    let encoded = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
     // Written whole and renamed into place: a reader must never see half a
     // command, and rename is the only way to get that without a lock.
-    let tmp = dir.join(format!(".{}.tmp", pid));
+    let tmp = dir.join(format!(".{pid}.tmp"));
     let mut f = match open_new(&tmp) {
         // Only this pid writes this name, so a leftover is our own, from a
         // shell killed mid-write. create_new refuses to follow a symlink into
@@ -104,11 +108,7 @@ fn write_record(data_path: &Path, pid: i32, rec: Record) -> std::io::Result<()> 
     };
     let result = f.write_all(&encoded);
     drop(f);
-    if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, file_for(data_path, pid)) {
+    if let Err(e) = result.and_then(|()| fs::rename(&tmp, file_for(data_path, pid))) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -135,34 +135,31 @@ pub fn end(data_path: &Path, pid: i32) {
 /// `end` never ran) is unlinked instead of returned. Errors are swallowed for
 /// the same reason as `begin` — this feeds a picker, not the store.
 pub fn rows(data_path: &Path, dir: Option<&str>) -> Vec<Row> {
-    let read_dir = match fs::read_dir(dir_for(data_path)) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
+    let Ok(read_dir) = fs::read_dir(dir_for(data_path)) else {
+        return Vec::new();
     };
 
     let mut out: Vec<(i32, Record)> = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
-        let pid = match path
+        let Some(pid) = path
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_suffix(".json"))
             .and_then(|n| n.parse::<i32>().ok())
-        {
-            Some(p) => p,
-            None => continue,
+        else {
+            continue;
         };
         if !alive(pid) {
             let _ = fs::remove_file(&path);
             continue;
         }
-        let rec: Record = match fs::read(&path).ok().and_then(|b| {
+        let Some(rec) = fs::read(&path).ok().and_then(|b| {
             // A torn or truncated file is skipped, never reported: the shell
             // that owns it will rewrite it on its next command.
-            serde_json::from_slice(&b).ok()
-        }) {
-            Some(r) => r,
-            None => continue,
+            serde_json::from_slice::<Record>(&b).ok()
+        }) else {
+            continue;
         };
         if rec.c.is_empty() {
             continue;
@@ -192,7 +189,7 @@ pub fn rows(data_path: &Path, dir: Option<&str>) -> Vec<Row> {
 }
 
 /// The full command behind an in-flight id, for the picker's preview and for
-/// accepting the row. None when the id is not in-flight or the shell is gone.
+/// accepting the row. `None` when the id is not in-flight or the shell is gone.
 pub fn get(data_path: &Path, id: &str) -> Option<String> {
     let pid = parse_id(id)?;
     if !alive(pid) {
@@ -207,7 +204,6 @@ pub fn get(data_path: &Path, id: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Data path inside a temp dir; `inflight/` lands beside it.
     struct TestDir {
         _dir: tempfile::TempDir,
         data: PathBuf,
@@ -220,7 +216,7 @@ mod tests {
     }
 
     fn me() -> i32 {
-        std::process::id() as i32
+        i32::try_from(std::process::id()).unwrap()
     }
 
     fn begin_default(t: &TestDir, pid: i32) {
@@ -229,8 +225,10 @@ mod tests {
 
     #[test]
     fn ids_do_not_collide_with_store_ids() {
-        // Store ids are `<base36>-<base36>`; neither side may parse the other.
         assert_eq!(parse_id("@1234"), Some(1234));
+        assert_eq!(parse_id("@+1234"), None);
+        assert_eq!(parse_id("@0"), None);
+        assert_eq!(parse_id("@-1"), None);
         assert_eq!(parse_id("2f-19"), None);
         assert_eq!(parse_id("0-1"), None);
         assert_eq!(parse_id("@"), None);
@@ -275,8 +273,6 @@ mod tests {
     #[test]
     fn dead_shells_records_are_swept_not_returned() {
         let t = test_dir();
-        // pid 1 is init and always alive; a record under a pid that cannot be
-        // running is the kill -9 case `end` never got to clean up.
         let dead = i32::MAX;
         begin_default(&t, dead);
         assert!(file_for(&t.data, dead).exists());
@@ -303,8 +299,7 @@ mod tests {
     #[test]
     fn newest_first() {
         let t = test_dir();
-        // Two records need two pids that both survive the liveness sweep; this
-        // process and its parent are the two guaranteed to be running.
+        // SAFETY: getppid has no preconditions and touches no memory we own.
         let parent = unsafe { libc::getppid() };
         assert_ne!(parent, me(), "need two distinct live pids");
         begin(&t.data, parent, "/work".into(), "older".into(), 10);
@@ -324,14 +319,9 @@ mod tests {
             .unwrap()
             .permissions()
             .mode();
-        assert_eq!(mode & 0o077, 0, "commands hold secrets: mode {:o}", mode);
+        assert_eq!(mode & 0o077, 0, "commands hold secrets: mode {mode:o}");
         let dmode = fs::metadata(dir_for(&t.data)).unwrap().permissions().mode();
-        assert_eq!(
-            dmode & 0o077,
-            0,
-            "directory leaks the set: mode {:o}",
-            dmode
-        );
+        assert_eq!(dmode & 0o077, 0, "directory leaks the set: mode {dmode:o}");
     }
 
     #[test]
@@ -350,7 +340,6 @@ mod tests {
     fn a_leftover_temp_file_does_not_wedge_the_shell() {
         let t = test_dir();
         begin_default(&t, me());
-        // What a SIGKILL between create and rename leaves behind.
         let tmp = dir_for(&t.data).join(format!(".{}.tmp", me()));
         fs::write(&tmp, b"garbage").unwrap();
         begin(&t.data, me(), "/work".into(), "after crash".into(), 43);
@@ -359,7 +348,7 @@ mod tests {
             "after crash",
             "a stale temp file must not block later records"
         );
-        assert!(!tmp.exists(), "temp file left behind: {:?}", tmp);
+        assert!(!tmp.exists(), "temp file left behind: {tmp:?}");
     }
 
     #[test]
