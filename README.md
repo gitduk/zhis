@@ -172,7 +172,7 @@ Subtleties:
 and `!` expansion within a session.
 
 ```zsh
-unset HISTFILE  # macOS /etc/zshrc sets it; unset stops zsh reading or writing the file
+unset HISTFILE  # unset stops zsh reading or writing a history file
 HISTSIZE=100000 # In-memory events for up-arrow and ! expansion
 SAVEHIST=0      # Never write a history file
 
